@@ -83,7 +83,11 @@ internal sealed partial class TextureLoader
 	internal static bool IsBlockCompressed( VtfFormat format ) => format is VtfFormat.DXT1 or VtfFormat.DXT1_ONEBITALPHA
 		or VtfFormat.DXT3 or VtfFormat.DXT5;
 
-	/// <summary>DXT1 and DXT5 originals upload directly as one whole mip chain, using a quarter to an eighth of the memory of RGBA. Cubemaps, sizes that are not whole blocks and the rarer DXT formats are expanded first.</summary>
+	/// <summary>
+	/// DXT1 and DXT5 originals upload as they are, using a quarter to an eighth of the memory of RGBA. Cubemaps and sizes that
+	/// are not whole blocks are expanded first. DXT3 is expanded too: the engine reads DXT3 blocks back wrongly, which left
+	/// original DXT3 artwork such as the startup logo and grass garbled when it stayed compressed.
+	/// </summary>
 	internal static bool StaysCompressed( VtfFormat format, int width, int height, int faces ) =>
 		format is VtfFormat.DXT1 or VtfFormat.DXT5 && faces == 1 && width % 4 == 0 && height % 4 == 0;
 
