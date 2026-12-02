@@ -1,5 +1,4 @@
 using System;
-using System.IO.Compression;
 
 namespace Sandbox.Mounting.Source1;
 
@@ -19,38 +18,35 @@ public abstract partial class BaseMount
 		}
 	}
 
-	internal void IndexMapPackage( byte[] bytes ) => IndexMapPackage( index, bytes );
-
-	internal static void IndexMapPackage( FileIndex target, byte[] bytes )
+	/// <summary>Indexes the embedded package of a map already in the current index.</summary>
+	internal void IndexMapPackage( string mapPath )
 	{
-		if ( bytes.Length == 0 )
-			return;
+		SourceFile map;
+		lock ( indexLock )
+			map = index.Files[mapPath];
+		var files = ReadMapPackage( map );
+		lock ( indexLock )
+			AddMapPackage( index, files );
+	}
 
-		using var stream = new MemoryStream( bytes, false );
-		using var archive = new ZipArchive( stream, ZipArchiveMode.Read );
-		const long limit = 64 * 1024 * 1024;
-		if ( archive.Entries.Count > 4096 )
-			throw new InvalidDataException( "This map's embedded content exceeds 4096 files." );
+	/// <summary>Indexes a map's embedded package. Only its directory is read; each file is read from the map when opened.</summary>
+	internal static void IndexMapPackage( FileIndex target, SourceFile map ) => AddMapPackage( target, ReadMapPackage( map ) );
+
+	private static Dictionary<string, SourceFile> ReadMapPackage( SourceFile map )
+	{
+		using var stream = map.Open();
+		var (offset, length) = LambdaWarsBsp.ReadLumpLocation( stream, 40 );
 		var files = new Dictionary<string, SourceFile>( StringComparer.OrdinalIgnoreCase );
-		long total = 0;
-		foreach ( var entry in archive.Entries )
-		{
-			var path = entry.FullName.Replace( '\\', '/' );
-			if ( string.IsNullOrWhiteSpace( path ) || path.StartsWith( '/' ) || path.Contains( ':' ) || path.Contains( '\0' )
-				|| path.Split( '/' ).Any( part => part is "." or ".." ) )
-				throw new InvalidDataException( $"Invalid embedded resource path: {path}" );
-			if ( path.EndsWith( '/' ) )
-				continue;
-			if ( entry.Length < 0 || entry.Length > limit - total )
-				throw new InvalidDataException( "This map's embedded content exceeds the 64 MiB import budget." );
-			total += entry.Length;
-			var data = new byte[(int)entry.Length];
-			using var input = entry.Open();
-			input.ReadExactly( data );
-			if ( input.ReadByte() != -1 || !files.TryAdd( path, new SourceFile( path, null, data ) ) )
-				throw new InvalidDataException( $"Duplicate or oversized embedded resource: {path}" );
-		}
+		foreach ( var entry in LambdaWarsMapPackage.ReadDirectory( stream, offset, length ) )
+			files.Add( entry.Path, new SourceFile( entry.Path, null, new EmbeddedFile( map, entry ) ) );
+		return files;
+	}
 
+	private static void AddMapPackage( FileIndex target, Dictionary<string, SourceFile> files )
+	{
+		var positions = new Dictionary<string, int>( StringComparer.OrdinalIgnoreCase );
+		for ( var i = 0; i < target.Resources.Count; i++ )
+			positions.TryAdd( target.Resources[i].Path, i );
 		foreach ( var file in files )
 		{
 			target.Files[file.Key] = file.Value;
@@ -58,8 +54,7 @@ public abstract partial class BaseMount
 			target.TextureFrameErrors.Remove( file.Key );
 			if ( !FileTypes.TryGetValue( Path.GetExtension( file.Key ), out var resource ) )
 				continue;
-			var position = target.Resources.FindIndex( value => value.Path.Equals( file.Key, StringComparison.OrdinalIgnoreCase ) );
-			if ( position >= 0 )
+			if ( positions.TryGetValue( file.Key, out var position ) )
 				target.Resources[position] = (file.Key, resource);
 			else
 				target.Resources.Add( (file.Key, resource) );

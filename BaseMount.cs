@@ -26,11 +26,6 @@ public abstract partial class BaseMount : BaseGameMount
 		{ ".mp3", new( ResourceType.Sound, static path => new Mp3SoundLoader( path ) ) }
 	};
 
-	internal void IndexContent( string directory ) => IndexContent( ScanContent( directory ) );
-
-	internal void IndexContent( IEnumerable<ContentSource> sources )
-		=> InstallContentIndex( PrepareContentIndex( sources ) );
-
 	internal FileIndex PrepareContentIndex( IEnumerable<ContentSource> sources )
 	{
 		var next = new FileIndex();

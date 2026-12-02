@@ -1,5 +1,4 @@
 ﻿using System;
-using System.Globalization;
 using System.IO;
 using Sandbox.Mounting;
 
@@ -7,9 +6,15 @@ namespace Sandbox.Mounting.Source1;
 
 public abstract partial class BaseMount
 {
-	internal readonly record struct SourceFile( string Filename, VpkArchive Package, byte[] Memory = null )
+	internal readonly record struct SourceFile( string Filename, VpkArchive Package, EmbeddedFile Embedded = null )
 	{
-		public Stream Open() => Memory is not null ? new MemoryStream( Memory, false ) : Package is null ? File.OpenRead( Filename ) : Package.OpenFile( Filename );
+		public Stream Open() => Embedded is not null ? Embedded.Open() : Package is null ? File.OpenRead( Filename ) : Package.OpenFile( Filename );
+	}
+
+	/// <summary>A file inside a map's embedded package, read from the map file each time it is opened.</summary>
+	internal sealed record EmbeddedFile( SourceFile Container, LambdaWarsMapPackage.Entry Entry )
+	{
+		public Stream Open() => LambdaWarsMapPackage.OpenEntry( Container.Open(), Entry );
 	}
 
 	internal readonly record struct ContentSource( string Path, bool IsArchive, bool Recursive = true );
@@ -57,39 +62,6 @@ public abstract partial class BaseMount
 		}
 	}
 
-	internal IEnumerable<ContentSource> ScanContent( string directory )
-	{
-		var root = Path.GetFullPath( directory );
-		var primary = Path.Combine( root, ContentDirectory );
-		var seen = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
-		foreach ( var path in System.IO.Directory.EnumerateFiles( root, "*.vpk", ContentFiles() )
-			.OrderBy( path => !path.StartsWith( primary + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase ) )
-			.ThenBy( path => path, StringComparer.OrdinalIgnoreCase ) )
-		{
-			var archive = ResolveArchive( path );
-			if ( archive is not null && seen.Add( archive ) )
-				yield return new( archive, true );
-		}
-		foreach ( var folder in System.IO.Directory.EnumerateDirectories( root, "*", ContentFiles( false ) )
-			.OrderBy( path => !path.Equals( primary, StringComparison.OrdinalIgnoreCase ) )
-			.ThenBy( path => path, StringComparer.OrdinalIgnoreCase ) )
-			yield return new( folder, false );
-		yield return new( root, false, false );
-	}
-
-	private static string ResolveArchive( string path )
-	{
-		var stem = Path.GetFileNameWithoutExtension( path );
-		var separator = stem.LastIndexOf( '_' );
-		if ( separator >= 0 && stem.Length - separator == 4
-			&& int.TryParse( stem.AsSpan( separator + 1 ), NumberStyles.None, CultureInfo.InvariantCulture, out _ )
-			&& File.Exists( Path.Combine( Path.GetDirectoryName( path ), stem[..separator] + "_dir.vpk" ) ) )
-			return null;
-		var directoryArchive = path[..^4] + "_dir.vpk";
-		return !path.EndsWith( "_dir.vpk", StringComparison.OrdinalIgnoreCase ) && File.Exists( directoryArchive )
-			? directoryArchive : path;
-	}
-
 	internal sealed class FileIndex : IDisposable
 	{
 		public readonly object SourceScope = new();
@@ -110,6 +82,24 @@ public abstract partial class BaseMount
 		public readonly Dictionary<string, SourceTrackDecoder> SequenceTracks = new( StringComparer.OrdinalIgnoreCase );
 		public readonly Dictionary<Material, SourceMaterialVariant> MaterialVariants = new( ReferenceEqualityComparer.Instance );
 		public Texture CameraRenderTarget;
+
+		/// <summary>
+		/// Copies the file lists into a new index that shares this one's archives without owning them. Caches start empty, so
+		/// the view releases its resources independently. The archives stay open until this index is disposed.
+		/// </summary>
+		public FileIndex CreateView()
+		{
+			var view = new FileIndex();
+			foreach ( var file in Files )
+				view.Files.Add( file.Key, file.Value );
+			foreach ( var frames in TextureFrames )
+				view.TextureFrames.Add( frames.Key, frames.Value );
+			foreach ( var error in TextureFrameErrors )
+				view.TextureFrameErrors.Add( error.Key, error.Value );
+			view.Resources.AddRange( Resources );
+			view.PropDataScripts.AddRange( PropDataScripts );
+			return view;
+		}
 
 		public bool Add( string path, VpkArchive package = null, string physicalPath = null )
 		{
@@ -206,7 +196,7 @@ public abstract partial class BaseMount
 		lock ( indexLock )
 		{
 			if ( index.Files.TryGetValue( modelPath.Replace( '\\', '/' ), out var model )
-				&& model.Package is null && model.Memory is null && Path.IsPathFullyQualified( model.Filename ) )
+				&& model.Package is null && model.Embedded is null && Path.IsPathFullyQualified( model.Filename ) )
 			{
 				var physicalPath = Path.ChangeExtension( model.Filename, extension );
 				if ( File.Exists( physicalPath ) )

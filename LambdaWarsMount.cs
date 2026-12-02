@@ -12,10 +12,15 @@ public sealed class LambdaWarsMount : BaseMount
 	private string activePackage;
 	private string installationPath;
 	private string requestedMap;
+	private FileIndex installationIndex;
+	private string installationIndexPath;
+	private List<(string Path, object Descriptor, string Error)> installationCatalog = new();
+	private FileIndex pendingInstallationIndex;
+	private string pendingInstallationPath;
+	private List<(string Path, object Descriptor, string Error)> pendingInstallationCatalog;
 	private FileIndex pendingIndex;
-	private string pendingIndexPath;
+	private FileIndex pendingIndexSource;
 	private int? stagedMapModelCount;
-	private List<(string Path, object Descriptor, string Error)> pendingCatalog;
 	private List<(string Path, object Descriptor, string Error)> activeCatalog = new();
 	internal int ContentRevision { get; private set; }
 	internal string LoadingStage { get; private set; } = "";
@@ -34,26 +39,57 @@ public sealed class LambdaWarsMount : BaseMount
 		if ( !InstallationSelection.IsAvailable )
 			return;
 
-		var directory = InstallationSelection.InstallationPath;
-
-		if ( pendingIndex is not null && string.Equals( pendingIndexPath, directory, StringComparison.OrdinalIgnoreCase ) )
-		{
-			InstallContentIndex( pendingIndex );
-			pendingIndex = null;
-			pendingIndexPath = null;
-			activeCatalog = pendingCatalog;
-			pendingCatalog = null;
-		}
-		else
-		{
-			IndexContent( InstallationSources( directory ) );
-			activeCatalog = ReadMapCatalog( CurrentIndex );
-		}
+		var directory = Path.GetFullPath( InstallationSelection.InstallationPath );
+		var retired = AdoptInstallationIndex( directory );
+		var view = pendingIndex is not null && pendingIndexSource == installationIndex ? pendingIndex : installationIndex.CreateView();
+		if ( view != pendingIndex )
+			pendingIndex?.Dispose();
+		pendingIndex = null;
+		pendingIndexSource = null;
+		InstallContentIndex( view );
+		retired?.Dispose();
+		activeCatalog = installationCatalog;
 		LambdaWarsContentAliases.Apply( this );
 		PrepareTextureFrames( CurrentIndex );
 		installationPath = Path.GetFullPath( directory );
 		ContentRevision++;
 		IsInstalled = true;
+	}
+
+	/// <summary>
+	/// Makes the installation's file index current, scanning the installation only when it changed. Every active index is a
+	/// view of this one, so switching maps never scans the installation again. Returns the replaced index for disposal once
+	/// nothing refers to its archives.
+	/// </summary>
+	private FileIndex AdoptInstallationIndex( string directory )
+	{
+		if ( pendingInstallationIndex is not null && string.Equals( pendingInstallationPath, directory, StringComparison.OrdinalIgnoreCase ) )
+		{
+			var replaced = installationIndex;
+			installationIndex = pendingInstallationIndex;
+			installationIndexPath = directory;
+			installationCatalog = pendingInstallationCatalog;
+			pendingInstallationIndex = null;
+			pendingInstallationPath = null;
+			pendingInstallationCatalog = null;
+			return replaced;
+		}
+		if ( installationIndex is not null && string.Equals( installationIndexPath, directory, StringComparison.OrdinalIgnoreCase ) )
+			return null;
+		var scanned = PrepareContentIndex( InstallationSources( directory ) );
+		try
+		{
+			installationCatalog = ReadMapCatalog( scanned );
+		}
+		catch
+		{
+			scanned.Dispose();
+			throw;
+		}
+		var previous = installationIndex;
+		installationIndex = scanned;
+		installationIndexPath = directory;
+		return previous;
 	}
 
 	private static IEnumerable<ContentSource> InstallationSources( string directory )
@@ -90,9 +126,12 @@ public sealed class LambdaWarsMount : BaseMount
 				throw new InvalidDataException( "The selected installation contains no readable original Lambda Wars maps." );
 			LambdaWarsInstallation.SaveManualPath( candidate );
 			pendingIndex?.Dispose();
-			pendingIndex = prepared;
-			pendingIndexPath = selection.InstallationPath;
-			pendingCatalog = catalog;
+			pendingIndex = null;
+			pendingIndexSource = null;
+			pendingInstallationIndex?.Dispose();
+			pendingInstallationIndex = prepared;
+			pendingInstallationPath = Path.GetFullPath( selection.InstallationPath );
+			pendingInstallationCatalog = catalog;
 			requestedMap = "";
 			stagedMapModelCount = null;
 			prepared = null;
@@ -108,20 +147,18 @@ public sealed class LambdaWarsMount : BaseMount
 		await Task.Run( () => SelectMap( mapId ) );
 		if ( string.Equals( ActiveMapId, mapId, StringComparison.OrdinalIgnoreCase ) )
 			return;
-		var root = installationPath;
+		var source = installationIndex ?? throw new InvalidOperationException( "The original installation has not been indexed." );
 		LoadingStage = $"Preparing a clean content index for {mapId}";
-		var prepared = await Task.Run( () =>
+		var (prepared, modelCount) = await Task.Run( () =>
 		{
-			var next = PrepareContentIndex( InstallationSources( root ) );
+			var next = source.CreateView();
 			try
 			{
-				using var stream = next.Files[$"maps/{mapId}.bsp"].Open();
-				var bsp = LambdaWarsBsp.ReadMetadata( stream );
-				IndexMapPackage( next, LambdaWarsBsp.ReadLump( stream, 40 ) );
+				var map = next.Files[$"maps/{mapId}.bsp"];
+				IndexMapPackage( next, map );
 				PrepareTextureFrames( next );
-				pendingCatalog = ReadMapCatalog( next );
-				stagedMapModelCount = bsp.Lumps[14].Length / 48;
-				return next;
+				using var stream = map.Open();
+				return (next, LambdaWarsBsp.ReadLump( stream, 14 ).Length / 48);
 			}
 			catch
 			{
@@ -131,7 +168,8 @@ public sealed class LambdaWarsMount : BaseMount
 		} );
 		pendingIndex?.Dispose();
 		pendingIndex = prepared;
-		pendingIndexPath = root;
+		pendingIndexSource = source;
+		stagedMapModelCount = modelCount;
 		requestedMap = mapId;
 	}
 
@@ -173,6 +211,7 @@ public sealed class LambdaWarsMount : BaseMount
 	private List<(string Path, object Descriptor, string Error)> ReadMapCatalog( FileIndex files )
 	{
 		Stream Open( string name ) => files.Files.TryGetValue( name, out var source ) ? source.Open() : throw new FileNotFoundException( name );
+		string PhysicalPath( string name ) => files.Files.TryGetValue( name, out var source ) && source.Package is null && source.Embedded is null ? source.Filename : null;
 		var catalog = new List<(string Path, object Descriptor, string Error)>();
 		var names = files.Files.Keys.Where( path => (path.StartsWith( "maps/hlw_", StringComparison.OrdinalIgnoreCase ) || path.StartsWith( "maps/or_", StringComparison.OrdinalIgnoreCase ))
 			&& path.EndsWith( ".bsp", StringComparison.OrdinalIgnoreCase ) ).ToArray();
@@ -190,7 +229,7 @@ public sealed class LambdaWarsMount : BaseMount
 				{
 					Id = id,
 					Title = id[(id.IndexOf( '_' ) + 1)..].Replace( '_', ' ' ),
-					Fingerprint = bsp.Fingerprint,
+					Fingerprint = LambdaWarsMapFingerprints.Get( PhysicalPath( name ), () => Open( name ) ),
 					StaticPropCount = staticProps.PropCount,
 					StaticPropModelCount = staticProps.ModelCount,
 					Center = bsp.Bounds.Center,
@@ -230,6 +269,7 @@ public sealed class LambdaWarsMount : BaseMount
 				catalog.Add( (name, null, exception.Message) );
 			}
 		}
+		LambdaWarsMapFingerprints.Save();
 		return catalog;
 	}
 
@@ -250,11 +290,10 @@ public sealed class LambdaWarsMount : BaseMount
 			var modelCount = stagedMapModelCount;
 			if ( modelCount is null )
 			{
-				using var stream = OpenContentFile( mapPath );
-				var selected = LambdaWarsBsp.ReadMetadata( stream );
-				IndexMapPackage( LambdaWarsBsp.ReadLump( stream, 40 ) );
+				IndexMapPackage( mapPath );
 				PrepareTextureFrames( CurrentIndex );
-				modelCount = selected.Lumps[14].Length / 48;
+				using var stream = OpenContentFile( mapPath );
+				modelCount = LambdaWarsBsp.ReadLump( stream, 14 ).Length / 48;
 			}
 			activePackage = mapPath;
 			for ( var modelIndex = 0; modelIndex < modelCount.Value; modelIndex++ )
@@ -316,7 +355,9 @@ public sealed class LambdaWarsMount : BaseMount
 		if ( preparedMaps.TryGetValue( filename, out var existing ) )
 			return existing;
 
-		var bsp = new LambdaWarsBsp( GetFileBytes( filename ) );
+		LambdaWarsBsp bsp;
+		using ( var source = OpenContentFile( filename ) )
+			bsp = LambdaWarsBsp.ReadForImport( source );
 		PrepareMapPackage( filename );
 		using var propSource = bsp.Open();
 		var staticProps = LambdaWarsStaticPropReader.Read( propSource.BaseStream );

@@ -2,7 +2,6 @@ using System;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -18,7 +17,6 @@ internal sealed class LambdaWarsBsp
 	internal readonly record struct Start( int OwnerNumber, string GroupName, Vector3 Position, Angles Rotation );
 
 	internal byte[] Bytes { get; }
-	private readonly string sourceFingerprint;
 	internal Lump[] Lumps { get; } = new Lump[64];
 	internal IReadOnlyList<Dictionary<string, string>> Entities { get; }
 	internal IReadOnlyDictionary<Dictionary<string, string>, string[]> BuildingCountOutputs { get; }
@@ -49,12 +47,9 @@ internal sealed class LambdaWarsBsp
 		}
 	}
 
-	internal string Fingerprint => sourceFingerprint ?? Convert.ToHexString( SHA256.HashData( Bytes ) ).ToLowerInvariant();
-
-	internal LambdaWarsBsp( byte[] bytes, string fingerprint = null )
+	internal LambdaWarsBsp( byte[] bytes )
 	{
 		Bytes = bytes;
-		sourceFingerprint = fingerprint;
 		using var reader = Open();
 		if ( reader.ReadUInt32() != 0x50534256 || reader.ReadInt32() is not (20 or 21) )
 			throw new InvalidDataException( "Unsupported Source BSP signature or version." );
@@ -132,13 +127,35 @@ internal sealed class LambdaWarsBsp
 		return multiBlendOffsets[displacement];
 	}
 
-	internal static LambdaWarsBsp ReadMetadata( Stream source )
+	/// <summary>The lumps the map catalog reads: entities, planes, nodes, leaves, models, leaf brushes, brushes and brush sides.</summary>
+	private static readonly int[] MetadataLumps = [0, 1, 5, 10, 14, 17, 18, 19];
+
+	/// <summary>
+	/// The lumps that building a battlefield reads. Lighting, visibility, physics and the embedded package are left out;
+	/// they are most of a map file and the importer does not use them.
+	/// </summary>
+	private static readonly int[] ImportLumps = [0, 1, 2, 3, 5, 6, 7, 10, 12, 13, 14, 16, 17, 18, 19, 26, 33, 35, 43, 44, 63];
+
+	private const int GameLump = 35;
+
+	/// <summary>Reads the catalog lumps of a map, each at most 8 MiB, without the rest of the file.</summary>
+	internal static LambdaWarsBsp ReadMetadata( Stream source ) => ReadLumps( source, MetadataLumps, 8 * 1024 * 1024 );
+
+	/// <summary>Reads only the lumps a battlefield import needs. Lumps that are left out read as empty.</summary>
+	internal static LambdaWarsBsp ReadForImport( Stream source ) => ReadLumps( source, ImportLumps, int.MaxValue );
+
+	/// <summary>
+	/// Copies the selected lumps into a compact BSP image with a rewritten header. Game-lump entries carry absolute file
+	/// offsets, so they are moved by the same distance as their lump.
+	/// </summary>
+	private static LambdaWarsBsp ReadLumps( Stream source, int[] lumps, int maximumLength )
 	{
 		if ( !source.CanSeek )
 			throw new NotSupportedException( "Map metadata requires a seekable source." );
 		var header = new byte[1036];
+		source.Position = 0;
 		source.ReadExactly( header );
-		var selected = new Dictionary<int, byte[]>();
+		var selected = new Dictionary<int, (int Offset, byte[] Data)>();
 		for ( var index = 0; index < 64; index++ )
 		{
 			var position = 8 + index * 16;
@@ -146,33 +163,79 @@ internal sealed class LambdaWarsBsp
 			var length = BitConverter.ToInt32( header, position + 4 );
 			if ( offset < 0 || length < 0 || (long)offset + length > source.Length )
 				throw new InvalidDataException( $"BSP lump {index} is outside the file." );
-			if ( index is 0 or 1 or 5 or 10 or 14 or 17 or 18 or 19 )
+			if ( Array.IndexOf( lumps, index ) >= 0 )
 			{
-				if ( length > 8 * 1024 * 1024 )
+				if ( length > maximumLength )
 					throw new InvalidDataException( "Map metadata exceeds the current import budget." );
 				var data = new byte[length];
 				source.Position = offset;
 				source.ReadExactly( data );
-				selected[index] = data;
+				selected[index] = (offset, data);
 			}
 			Array.Clear( header, position, 8 );
 		}
 		source.Position = 0;
-		var fingerprint = Convert.ToHexString( SHA256.HashData( source ) ).ToLowerInvariant();
-		using var compact = new MemoryStream();
-		compact.Write( header );
-		foreach ( var entry in selected )
+		var size = header.LongLength + selected.Values.Sum( entry => (long)entry.Data.Length );
+		if ( size > int.MaxValue )
+			throw new InvalidDataException( "Map lumps exceed the current import budget." );
+		var compact = new byte[size];
+		header.CopyTo( compact, 0 );
+		var next = header.Length;
+		foreach ( var (index, entry) in selected )
 		{
-			var offset = checked((int)compact.Position);
-			compact.Write( entry.Value );
-			var end = compact.Position;
-			compact.Position = 8 + entry.Key * 16;
-			using var writer = new BinaryWriter( compact, Encoding.UTF8, true );
-			writer.Write( offset );
-			writer.Write( entry.Value.Length );
-			compact.Position = end;
+			entry.Data.CopyTo( compact, next );
+			BitConverter.TryWriteBytes( compact.AsSpan( 8 + index * 16 ), next );
+			BitConverter.TryWriteBytes( compact.AsSpan( 12 + index * 16 ), entry.Data.Length );
+			if ( index == GameLump )
+				RelocateGameLumps( compact.AsSpan( next, entry.Data.Length ), next - entry.Offset );
+			next += entry.Data.Length;
 		}
-		return new LambdaWarsBsp( compact.ToArray(), fingerprint );
+		return new LambdaWarsBsp( compact );
+	}
+
+	/// <summary>Moves the absolute offsets in a game-lump directory by <paramref name="delta"/>.</summary>
+	private static void RelocateGameLumps( Span<byte> directory, long delta )
+	{
+		if ( directory.Length < 4 )
+			return;
+		var count = BitConverter.ToInt32( directory );
+		if ( count < 0 || 4L + count * 16L > directory.Length )
+			throw new InvalidDataException( "The BSP game-lump directory count is invalid." );
+		for ( var entry = 0; entry < count; entry++ )
+		{
+			var field = directory.Slice( 4 + entry * 16 + 8, 4 );
+			var offset = BitConverter.ToInt32( field ) + delta;
+			if ( offset < 0 || offset > int.MaxValue )
+				throw new InvalidDataException( "A BSP game lump is outside the file." );
+			BitConverter.TryWriteBytes( field, (int)offset );
+		}
+	}
+
+	/// <summary>Reads where one lump lies in a BSP file, checked against the file's length.</summary>
+	internal static (int Offset, int Length) ReadLumpLocation( Stream source, int index )
+	{
+		if ( (uint)index >= 64 )
+			throw new ArgumentOutOfRangeException( nameof( index ) );
+		if ( !source.CanSeek )
+			throw new NotSupportedException( "Map lump reading requires a seekable source." );
+		var originalPosition = source.Position;
+		try
+		{
+			source.Position = 0;
+			using var reader = new BinaryReader( source, Encoding.UTF8, true );
+			if ( reader.ReadUInt32() != 0x50534256 || reader.ReadInt32() is not (20 or 21) )
+				throw new InvalidDataException( "Unsupported Source BSP signature or version." );
+			source.Position = 8 + index * 16;
+			var offset = reader.ReadInt32();
+			var length = reader.ReadInt32();
+			if ( offset < 0 || length < 0 || (long)offset + length > source.Length )
+				throw new InvalidDataException( $"BSP lump {index} is outside the file." );
+			return (offset, length);
+		}
+		finally
+		{
+			source.Position = originalPosition;
+		}
 	}
 
 	/// <summary>Reads one validated lump directly from a BSP without allocating the complete map.</summary>
